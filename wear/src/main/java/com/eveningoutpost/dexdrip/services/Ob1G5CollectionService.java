@@ -633,17 +633,22 @@ public class Ob1G5CollectionService extends G5BaseService {
         final boolean isDeviceLocallyBonded = isDeviceLocallyBonded();
         UserError.Log.d(TAG, "Attempting to create bond, device is : " + (isDeviceLocallyBonded ? "BONDED" : "NOT Bonded"));
 
-        if (isDeviceLocallyBonded && getInitiateBondingFlag()) {
-            UserError.Log.d(TAG, "Device is marked as bonded but we are being asked to bond so attempting to unbond first");
-            unbondIfAllowed();
-            changeState(CLOSE);
+        if (isDeviceLocallyBonded) {
+            UserError.Log.d(TAG, "Already bonded - skipping any re-bond and proceeding");
+            changeState(GET_DATA);
         } else {
 
             try {
                 Ob1G5StateMachine.doKeepAlive(this, connection, () -> {
-                    weInitiatedBondConfirmation = 1;
-                    instantCreateBondIfAllowed();
+                    if (getInitiateBondingFlag()) {
+                        weInitiatedBondConfirmation = 1;
+                        instantCreateBondIfAllowed();
+                    } else {
+                        UserError.Log.d(TAG, "Initiate bonding flag is off - waiting for peer side to request");
+                    }
                 });
+                // вернёмся к активному коннекту немного позже
+                background_automata(4000);
 
                 //background_automata(10000);
             } catch (Exception e) {
@@ -674,7 +679,7 @@ public class Ob1G5CollectionService extends G5BaseService {
     }
 
     private void tryLoadingSavedMAC() {
-        if ((transmitterMAC == null) || (!transmitterIDmatchingMAC.equals(transmitterID))) {
+        if ((transmitterMAC == null) || (transmitterIDmatchingMAC == null) || (!transmitterIDmatchingMAC.equals(transmitterID))) {
             if (transmitterID != null) {
                 final String this_mac = PersistentStore.getString(OB1G5_MACSTORE + transmitterID);
                 if (this_mac.length() == 17) {
@@ -1167,9 +1172,19 @@ public class Ob1G5CollectionService extends G5BaseService {
         UserError.Log.d(TAG, "Connection Disconnected/Failed: " + throwable);
 
         if (state == DISCOVER) {
-            // possible encryption failure
-            if (!resetBondIfAllowed(false) && android_wear) {
-                UserError.Log.d(TAG, "Trying alternate reconnection strategy");
+            final String t = String.valueOf(throwable);
+            final boolean authError =
+                    t.contains("INSUFFICIENT_AUTHENTICATION")
+                            || t.contains("INSUFFICIENT_ENCRYPTION")
+                            || t.contains("NOT_ENCRYPTED")
+                            || t.contains("AUTHENTICAT")
+                            || t.contains("GATT_AUTH");
+
+            if (authError && Pref.getBoolean("ob1_g5_allow_resetbond", true)) {
+                UserError.Log.d(TAG, "Auth-related failure during DISCOVER -> trying reset bond");
+                resetBondIfAllowed(false);
+            } else {
+                UserError.Log.d(TAG, "Non-auth DISCOVER failure -> reconnect without touching bond");
                 changeState(CONNECT_NOW);
             }
             return;
@@ -1312,7 +1327,13 @@ public class Ob1G5CollectionService extends G5BaseService {
                 if (!always_discover) {
                     do_discovery = false;
                 }
-                changeState(STATE.CHECK_AUTH);
+                // NEW: если ещё нет локального bond и включён флаг "инициировать бондинг" — сначала PREBOND
+                if (!isDeviceLocallyBonded() && getInitiateBondingFlag()) {
+                    UserError.Log.d(TAG, "CGM service found, not bonded yet -> PREBOND");
+                    changeState(STATE.PREBOND);
+                } else {
+                    changeState(STATE.CHECK_AUTH);
+                }
                 return;
             }
         }
